@@ -13,6 +13,10 @@ NSString *const ReceiveProgressNotification = @"LocalSendReceiveProgressNotifica
 NSString *const ReceivedFilesDidChangeNotification = @"LocalSendReceivedFilesDidChangeNotification";
 NSString *const ReceivePeerDidRegisterNotification = @"LocalSendReceivePeerDidRegisterNotification";
 
+#if DIPOLSHARE_DEV_TESTING
+NSString *const ReceiveErrorTestDidChangeNotification = @"ReceiveErrorTestDidChangeNotification";
+#endif
+
 @interface IncomingUpload : NSObject {
   @public
     NSString *sessionIdentifier;
@@ -66,6 +70,10 @@ static NSDictionary *JSONResponse(NSInteger status, id payload) {
     return [NSDictionary
         dictionaryWithObjectsAndKeys:[NSNumber numberWithInteger:status], @"status", body, @"body", nil];
 }
+static NSDictionary *ReceiveErrorResponse(ReceiveResult result) {
+    return [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInteger:result.status], @"status",
+                                                      ReceiveResultBody(result), @"body", nil];
+}
 static NSDictionary *ParseReceiveQuery(NSString *target) {
     NSRange separator = [target rangeOfString:@"?"];
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -92,17 +100,17 @@ static NSDictionary *ParseReceiveQuery(NSString *target) {
 static BOOL IsValidReceiveString(id value, NSUInteger maximum) {
     return [value isKindOfClass:[NSString class]] && [value length] > 0 && [value length] <= maximum;
 }
-static BOOL ReadReceiveFileSize(id value, unsigned long long *byteCount) {
+static ReceiveResult ReadReceiveFileSize(id value, unsigned long long *byteCount) {
     if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((CFTypeRef)value) == CFBooleanGetTypeID()) {
-        return NO;
+        return ReceiveInvalidFile;
     }
     double numericSize = [value doubleValue];
-    if (!isfinite(numericSize) || numericSize < 0 || numericSize > 68719476736.0 ||
-        floor(numericSize) != numericSize) {
-        return NO;
+    if (!isfinite(numericSize) || numericSize < 0 || floor(numericSize) != numericSize) {
+        return ReceiveInvalidFile;
     }
+    if (numericSize > 68719476736.0) return ReceiveSizeLimit;
     *byteCount = [value unsignedLongLongValue];
-    return YES;
+    return ReceiveOK;
 }
 static BOOL IsValidReceiveHash(id value) {
     return value == nil || value == [NSNull null] ||
@@ -112,22 +120,17 @@ static BOOL IsValidReceiveHash(id value) {
                                                invertedSet]]
                     .location == NSNotFound);
 }
-static NSString *ValidatedReceiveFileName(id value) {
-    if (!IsValidReceiveString(value, 1024) || [value hasPrefix:@"/"] || [value hasPrefix:@"\\"] ||
-        [value rangeOfString:@":"].location != NSNotFound ||
-        [value rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {
-        return nil;
+static ReceiveResult CheckReceiveFileName(id name) {
+    if (!IsValidReceiveString(name, 1024) || [name hasPrefix:@"/"] || [name hasPrefix:@"\\"] ||
+        [name hasPrefix:@"."] || [name rangeOfString:@":"].location != NSNotFound ||
+        [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound ||
+        [[name dataUsingEncoding:NSUTF8StringEncoding] length] > 240) {
+        return ReceiveInvalidName;
     }
-    // This version receives individual files, not directory trees.
-    if ([value rangeOfString:@"/"].location != NSNotFound ||
-        [value rangeOfString:@"\\"].location != NSNotFound || [value isEqual:@"."] || [value isEqual:@".."] ||
-        [value hasPrefix:@"."]) {
-        return nil;
+    if ([name rangeOfString:@"/"].location != NSNotFound || [name rangeOfString:@"\\"].location != NSNotFound) {
+        return ReceiveFolder;
     }
-    if ([[value dataUsingEncoding:NSUTF8StringEncoding] length] > 240) {
-        return nil;
-    }
-    return value;
+    return ReceiveOK;
 }
 
 @interface Receiver ()
@@ -146,14 +149,14 @@ static NSString *ValidatedReceiveFileName(id value) {
 - (NSMutableDictionary *)prepareFilesForUpload:(NSDictionary *)files
                                   displayFiles:(NSMutableArray *)displayFiles
                                 totalByteCount:(unsigned long long *)totalByteCount
-                                responseStatus:(NSInteger *)status;
+                                     errorResult:(ReceiveResult *)result;
 - (void)waitForReceiveDecisionLocked:(NSDictionary *)session server:(ReceiveServer *)server;
 - (void)postNotification:(NSString *)notificationName info:(NSDictionary *)info;
 - (void)deliverNotification:(NSDictionary *)event;
 - (void)progressLocked:(NSString *)status active:(BOOL)active error:(BOOL)error;
 - (void)cancelLocked:(NSString *)status error:(BOOL)error;
 - (BOOL)peerMatchesLocked:(NSDictionary *)peer;
-- (BOOL)hasSpaceLocked:(unsigned long long)byteCount;
+- (ReceiveResult)checkSpaceLocked:(unsigned long long)byteCount;
 - (void)expireLocked;
 @end
 
@@ -176,6 +179,30 @@ static NSString *ValidatedReceiveFileName(id value) {
     }
     return self;
 }
+
+#if DIPOLSHARE_DEV_TESTING
+- (ReceiveErrorTest)pendingErrorTest {
+    [_sessionCondition lock];
+    ReceiveErrorTest test = _pendingErrorTest;
+    [_sessionCondition unlock];
+    return test;
+}
+
+- (void)setTestResult:(ReceiveResult)result forStage:(ReceiveTestStage)stage {
+    [_sessionCondition lock];
+    _pendingErrorTest = (ReceiveErrorTest){stage, result};
+    [_sessionCondition unlock];
+    [self postNotification:ReceiveErrorTestDidChangeNotification info:nil];
+}
+
+- (ReceiveResult)consumeTestForStageLocked:(ReceiveTestStage)stage {
+    if (_pendingErrorTest.stage != stage) return ReceiveOK;
+    ReceiveResult result = _pendingErrorTest.result;
+    _pendingErrorTest = (ReceiveErrorTest){ReceiveTestOff, ReceiveOK};
+    [self postNotification:ReceiveErrorTestDidChangeNotification info:nil];
+    return result;
+}
+#endif
 
 - (void)setLocalInfo:(NSDictionary *)info {
     [_sessionCondition lock];
@@ -219,14 +246,14 @@ static NSString *ValidatedReceiveFileName(id value) {
            [[peer objectForKey:@"fingerprint"] isEqual:[_currentSession objectForKey:@"fingerprint"]];
 }
 
-- (BOOL)hasSpaceLocked:(unsigned long long)byteCount {
-    return [_fileStore hasSpaceForByteCount:byteCount];
+- (ReceiveResult)checkSpaceLocked:(unsigned long long)byteCount {
+    return [_fileStore checkSpaceForByteCount:byteCount];
 }
 
 - (void)expireLocked {
     if (_currentSession != nil && [[_currentSession objectForKey:@"state"] isEqual:@"accepted"] &&
         -[[_currentSession objectForKey:@"lastActivity"] timeIntervalSinceNow] > 120.0) {
-        [self cancelLocked:@"Receiving timed out." error:YES];
+        [self cancelLocked:ReceiveTimeoutMessage error:YES];
     }
 }
 
@@ -250,19 +277,19 @@ static NSString *ValidatedReceiveFileName(id value) {
     [_sessionCondition lock];
     if ([[_currentSession objectForKey:@"sessionId"] isEqual:requestIdentifier] &&
         [[_currentSession objectForKey:@"state"] isEqual:@"pending"]) {
-        if (accept && [self hasSpaceLocked:[[_currentSession objectForKey:@"total"] unsignedLongLongValue]]) {
+        ReceiveResult decision = accept
+            ? [self checkSpaceLocked:[[_currentSession objectForKey:@"total"] unsignedLongLongValue]]
+            : ReceiveDeclined;
+        if (decision.status == 200) {
             [_currentSession setObject:@"accepted" forKey:@"state"];
             [_currentSession setObject:[NSDate date] forKey:@"lastActivity"];
             [self progressLocked:@"Waiting for the sender…" active:YES error:NO];
+            [_sessionCondition broadcast];
+            [self postNotification:ReceiveRequestNotification info:nil];
         } else {
-            [_currentSession setObject:@"declined" forKey:@"state"];
-            [self
-                progressLocked:accept ? @"Not enough storage to receive these files." : @"Transfer declined."
-                        active:NO
-                         error:accept];
+            [_currentSession setObject:ReceiveErrorResponse(decision) forKey:@"decisionResponse"];
+            [self cancelLocked:decision.message error:accept];
         }
-        [_sessionCondition broadcast];
-        [self postNotification:ReceiveRequestNotification info:nil];
     }
     [_sessionCondition unlock];
 }
@@ -331,7 +358,7 @@ static NSString *ValidatedReceiveFileName(id value) {
     NSString *path = [[target componentsSeparatedByString:@"?"] objectAtIndex:0];
     NSDictionary *query = ParseReceiveQuery(target);
     if (query == nil) {
-        return JSONResponse(400, nil);
+        return ReceiveErrorResponse(ReceiveInvalidQuery);
     }
     [_sessionCondition lock];
     NSDictionary *response = [[self responseForMethodLocked:method
@@ -351,7 +378,7 @@ static NSString *ValidatedReceiveFileName(id value) {
                                      peer:(NSDictionary *)peer
                                    server:(ReceiveServer *)server {
     if (!_isReceivingEnabled) {
-        return JSONResponse(503, nil);
+        return ReceiveErrorResponse(ReceiveDisabled);
     }
     [self expireLocked];
     if ([path isEqual:@"/api/localsend/v2/info"] && [method isEqual:@"GET"]) {
@@ -362,7 +389,7 @@ static NSString *ValidatedReceiveFileName(id value) {
     }
     if (![[peer objectForKey:@"protocol"] isEqual:@"https"] ||
         !IsValidReceiveString([peer objectForKey:@"fingerprint"], 64)) {
-        return JSONResponse(426, nil);
+        return ReceiveErrorResponse(ReceiveHTTPSRequired);
     }
     if ([path isEqual:@"/api/localsend/v2/cancel"] && [method isEqual:@"POST"]) {
         return [self cancellationResponseForQueryLocked:query peer:peer];
@@ -370,14 +397,14 @@ static NSString *ValidatedReceiveFileName(id value) {
     if ([path isEqual:@"/api/localsend/v2/prepare-upload"] && [method isEqual:@"POST"]) {
         return [self prepareUploadResponseForBodyLocked:body peer:peer server:server];
     }
-    return JSONResponse(404, nil);
+    return ReceiveErrorResponse(ReceiveUnknownRequest);
 }
 
 - (NSDictionary *)registrationResponseForBodyLocked:(NSData *)body peer:(NSDictionary *)peer {
     id payload = [JSON JSONObjectWithData:body options:0 error:NULL];
     id alias = [payload isKindOfClass:[NSDictionary class]] ? [payload objectForKey:@"alias"] : nil;
     if (!IsValidReceiveString(alias, 256)) {
-        return JSONResponse(400, nil);
+        return ReceiveErrorResponse(ReceiveInvalidOffer);
     }
     NSMutableDictionary *message = [[payload mutableCopy] autorelease];
     if ([[peer objectForKey:@"protocol"] isEqual:@"https"]) {
@@ -399,36 +426,41 @@ static NSString *ValidatedReceiveFileName(id value) {
     if (authorized) {
         [self cancelLocked:@"The sender cancelled the transfer." error:NO];
     }
-    return JSONResponse(authorized ? 200 : 403, nil);
+    return authorized ? JSONResponse(200, nil) : ReceiveErrorResponse(ReceiveUnauthorized);
 }
 
 - (NSMutableDictionary *)prepareFilesForUpload:(NSDictionary *)files
                                   displayFiles:(NSMutableArray *)displayFiles
                                 totalByteCount:(unsigned long long *)totalByteCount
-                                responseStatus:(NSInteger *)status {
+                                     errorResult:(ReceiveResult *)result {
     NSMutableDictionary *acceptedFiles = [NSMutableDictionary dictionary];
     unsigned long long combinedByteCount = 0;
     for (NSString *fileIdentifier in [[files allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
         id file = [files objectForKey:fileIdentifier];
         if (!IsValidReceiveString(fileIdentifier, 256) ||
             ![file isKindOfClass:[NSDictionary class]]) {
-            *status = 400;
+            *result = ReceiveInvalidFile;
             return nil;
         }
-        NSString *fileName = ValidatedReceiveFileName([file objectForKey:@"fileName"]);
+        NSString *fileName = [file objectForKey:@"fileName"];
         NSString *fileType = [file objectForKey:@"fileType"];
         unsigned long long byteCount;
-        if (fileName == nil || !IsValidReceiveString(fileType, 256) ||
-            ![[file objectForKey:@"id"] isEqual:fileIdentifier] ||
-            !ReadReceiveFileSize([file objectForKey:@"size"], &byteCount) ||
-            !IsValidReceiveHash([file objectForKey:@"sha256"]) ||
-            combinedByteCount > 68719476736ULL - byteCount) {
-            *status = 400;
+        *result = CheckReceiveFileName(fileName);
+        if (result->status != 200) return nil;
+        if (!IsValidReceiveString(fileType, 256) || ![[file objectForKey:@"id"] isEqual:fileIdentifier] ||
+            !IsValidReceiveHash([file objectForKey:@"sha256"])) {
+            *result = ReceiveInvalidFile;
+            return nil;
+        }
+        *result = ReadReceiveFileSize([file objectForKey:@"size"], &byteCount);
+        if (result->status != 200) return nil;
+        if (combinedByteCount > 68719476736ULL - byteCount) {
+            *result = ReceiveSizeLimit;
             return nil;
         }
         NSString *token = CreateReceiveToken();
         if (token == nil) {
-            *status = 500;
+            *result = ReceiveSetupFailed;
             return nil;
         }
         NSMutableDictionary *entry = [NSMutableDictionary
@@ -455,7 +487,7 @@ static NSString *ValidatedReceiveFileName(id value) {
                                                 peer:(NSDictionary *)peer
                                               server:(ReceiveServer *)server {
     if (_currentSession != nil) {
-        return JSONResponse(409, nil);
+        return ReceiveErrorResponse(ReceiveBusy);
     }
     id payload = [JSON JSONObjectWithData:body options:0 error:NULL];
     NSDictionary *info = [payload isKindOfClass:[NSDictionary class]] ? [payload objectForKey:@"info"] : nil;
@@ -463,25 +495,34 @@ static NSString *ValidatedReceiveFileName(id value) {
         [payload isKindOfClass:[NSDictionary class]] ? [payload objectForKey:@"files"] : nil;
     NSString *alias = [info isKindOfClass:[NSDictionary class]] ? [info objectForKey:@"alias"] : nil;
     if (!IsValidReceiveString(alias, 256) || ![files isKindOfClass:[NSDictionary class]] ||
-        [files count] == 0 || [files count] > 100) {
-        return JSONResponse(400, nil);
+        [files count] == 0) {
+        return ReceiveErrorResponse(ReceiveInvalidOffer);
     }
+    if ([files count] > 100) return ReceiveErrorResponse(ReceiveFileLimit);
     NSMutableArray *displayFiles = [NSMutableArray array];
     unsigned long long totalByteCount = 0;
-    NSInteger validationStatus = 400;
+    ReceiveResult validation = ReceiveInvalidOffer;
     NSMutableDictionary *acceptedFiles = [self prepareFilesForUpload:files
                                                         displayFiles:displayFiles
                                                       totalByteCount:&totalByteCount
-                                                      responseStatus:&validationStatus];
+                                                         errorResult:&validation];
     if (acceptedFiles == nil) {
-        return JSONResponse(validationStatus, nil);
+        return ReceiveErrorResponse(validation);
     }
-    if (![self hasSpaceLocked:totalByteCount]) {
-        return JSONResponse(507, nil);
+    ReceiveResult space = [self checkSpaceLocked:totalByteCount];
+    if (space.status != 200) {
+        return ReceiveErrorResponse(space);
     }
+#if DIPOLSHARE_DEV_TESTING
+    ReceiveResult test = [self consumeTestForStageLocked:ReceiveTestOffer];
+    if (test.status != 200) {
+        [self progressLocked:test.message active:NO error:YES];
+        return ReceiveErrorResponse(test);
+    }
+#endif
     NSString *sessionIdentifier = CreateReceiveToken();
     if (sessionIdentifier == nil) {
-        return JSONResponse(500, nil);
+        return ReceiveErrorResponse(ReceiveSetupFailed);
     }
     NSDictionary *request = [NSDictionary
         dictionaryWithObjectsAndKeys:sessionIdentifier, @"requestId", alias, @"senderAlias", displayFiles,
@@ -509,10 +550,12 @@ static NSString *ValidatedReceiveFileName(id value) {
                                                                                          @"sessionId", tokens,
                                                                                          @"files", nil]);
     } else {
-        if (_currentSession == session) {
-            [self cancelLocked:@"Transfer declined or request expired." error:NO];
+        response = [[[session objectForKey:@"decisionResponse"] retain] autorelease];
+        if (response == nil) {
+            ReceiveResult result = _currentSession == session ? ReceiveExpired : ReceiveEnded;
+            response = ReceiveErrorResponse(result);
+            if (_currentSession == session) [self cancelLocked:result.message error:NO];
         }
-        response = JSONResponse(403, nil);
     }
     [session release];
     return response;
@@ -539,11 +582,11 @@ static NSString *ValidatedReceiveFileName(id value) {
     beginUploadToTarget:(NSString *)target
                 headers:(NSDictionary *)headers
                    peer:(NSDictionary *)peer
-            errorStatus:(NSInteger *)status {
+                 result:(ReceiveResult *)result {
     NSDictionary *query = ParseReceiveQuery(target);
-    *status = 403;
+    *result = ReceiveUnauthorized;
     if (query == nil) {
-        *status = 400;
+        *result = ReceiveInvalidQuery;
         return nil;
     }
     [_sessionCondition lock];
@@ -561,25 +604,33 @@ static NSString *ValidatedReceiveFileName(id value) {
         return nil;
     }
     if (![[file objectForKey:@"state"] isEqual:@"waiting"]) {
-        *status = 409;
+        *result = ReceiveDuplicateUpload;
         [_sessionCondition unlock];
         return nil;
     }
     unsigned long long expectedByteCount = [[file objectForKey:@"size"] unsignedLongLongValue];
     NSString *length = [headers objectForKey:@"content-length"];
     if (length != nil && strtoull([length UTF8String], NULL, 10) != expectedByteCount) {
-        *status = 400;
+        *result = ReceiveSizeMismatch;
         [_sessionCondition unlock];
         return nil;
     }
-    if (![self hasSpaceLocked:expectedByteCount]) {
-        *status = 507;
+    *result = [self checkSpaceLocked:expectedByteCount];
+    if (result->status != 200) {
         [_sessionCondition unlock];
         return nil;
     }
+#if DIPOLSHARE_DEV_TESTING
+    *result = [self consumeTestForStageLocked:ReceiveTestUploadStart];
+    if (result->status != 200) {
+        [self cancelLocked:result->message error:YES];
+        [_sessionCondition unlock];
+        return nil;
+    }
+#endif
     NSString *storageIdentifier = CreateReceiveToken();
     if (storageIdentifier == nil) {
-        *status = 500;
+        *result = ReceiveSetupFailed;
         [_sessionCondition unlock];
         return nil;
     }
@@ -595,7 +646,7 @@ static NSString *ValidatedReceiveFileName(id value) {
     upload->fileDescriptor = open([upload->temporaryPath fileSystemRepresentation],
                                   O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
     if (upload->fileDescriptor < 0) {
-        *status = 507;
+        *result = ReceiveStagingFailed;
         [_sessionCondition unlock];
         return nil;
     }
@@ -603,22 +654,22 @@ static NSString *ValidatedReceiveFileName(id value) {
     [_activeUploads addObject:upload];
     [file setObject:@"uploading" forKey:@"state"];
     [_currentSession setObject:[NSDate date] forKey:@"lastActivity"];
-    *status = 200;
+    *result = ReceiveOK;
     [_sessionCondition unlock];
     return upload;
 }
 
-- (BOOL)receiveServer:(ReceiveServer *)server upload:(id)payload appendData:(NSData *)data {
+- (ReceiveResult)receiveServer:(ReceiveServer *)server upload:(id)payload appendData:(NSData *)data {
     IncomingUpload *upload = payload;
     [_sessionCondition lock];
     if (![_activeUploads containsObject:upload] || upload->fileDescriptor < 0) {
         [_sessionCondition unlock];
-        return NO;
+        return ReceiveEnded;
     }
     if ([data length] > upload->expectedByteCount - upload->receivedByteCount) {
-        [self cancelLocked:@"Receiving failed: the sender sent more bytes than expected." error:YES];
+        [self cancelLocked:ReceiveSizeMismatch.message error:YES];
         [_sessionCondition unlock];
-        return NO;
+        return ReceiveSizeMismatch;
     }
     const unsigned char *bytes = [data bytes];
     NSUInteger offset = 0;
@@ -628,9 +679,10 @@ static NSString *ValidatedReceiveFileName(id value) {
             continue;
         }
         if (written <= 0) {
-            [self cancelLocked:@"Receiving failed: could not write the file. Check free storage." error:YES];
+            ReceiveResult failure = written < 0 && errno == ENOSPC ? ReceiveInsufficientSpace : ReceiveWriteFailed;
+            [self cancelLocked:failure.message error:YES];
             [_sessionCondition unlock];
-            return NO;
+            return failure;
         }
         offset += written;
     }
@@ -653,20 +705,20 @@ static NSString *ValidatedReceiveFileName(id value) {
                        error:NO];
     }
     [_sessionCondition unlock];
-    return YES;
+    return ReceiveOK;
 }
 
-- (NSInteger)receiveServer:(ReceiveServer *)server finishUpload:(id)payload {
+- (ReceiveResult)receiveServer:(ReceiveServer *)server finishUpload:(id)payload {
     IncomingUpload *upload = payload;
     [_sessionCondition lock];
     if (![_activeUploads containsObject:upload] || upload->fileDescriptor < 0) {
         [_sessionCondition unlock];
-        return 403;
+        return ReceiveEnded;
     }
     if (upload->receivedByteCount != upload->expectedByteCount) {
-        [self cancelLocked:@"Receiving failed: incomplete file." error:YES];
+        [self cancelLocked:ReceiveIncomplete.message error:YES];
         [_sessionCondition unlock];
-        return 400;
+        return ReceiveIncomplete;
     }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &upload->sha256Context);
@@ -676,7 +728,20 @@ static NSString *ValidatedReceiveFileName(id value) {
     }
     NSMutableDictionary *file = [[_currentSession objectForKey:@"files"] objectForKey:upload->fileIdentifier];
     NSString *expectedSHA256 = [file objectForKey:@"sha256"];
-    if (expectedSHA256 != nil && ![sha256 isEqual:expectedSHA256]) {
+    BOOL checksumMismatch = expectedSHA256 != nil && ![sha256 isEqual:expectedSHA256];
+#if DIPOLSHARE_DEV_TESTING
+    if (!checksumMismatch) {
+        ReceiveResult test = [self consumeTestForStageLocked:ReceiveTestUploadFinish];
+        if (test.status == ReceiveChecksumMismatch.status) {
+            checksumMismatch = YES;
+        } else if (test.status != 200) {
+            [self cancelLocked:test.message error:YES];
+            [_sessionCondition unlock];
+            return test;
+        }
+    }
+#endif
+    if (checksumMismatch) {
         close(upload->fileDescriptor);
         upload->fileDescriptor = -1;
         [_fileStore removeStagedFileAtPath:upload->temporaryPath];
@@ -689,26 +754,26 @@ static NSString *ValidatedReceiveFileName(id value) {
         [file setObject:@"waiting" forKey:@"state"];
         [_activeUploads removeObject:upload];
         if (attempts >= 3) {
-            [self cancelLocked:@"Receiving failed: file checksum mismatch." error:YES];
+            [self cancelLocked:ReceiveChecksumMismatch.message error:YES];
         }
         [_sessionCondition unlock];
-        return 422;
+        return ReceiveChecksumMismatch;
     }
     int syncResult = fsync(upload->fileDescriptor);
     int closeResult = close(upload->fileDescriptor);
     upload->fileDescriptor = -1;
-    NSString *saveError = @"Receiving failed: could not save the file.";
-    BOOL saved = syncResult == 0 && closeResult == 0 &&
-                 [_fileStore saveStagedFileAtPath:upload->temporaryPath
+    ReceiveResult result = ReceiveSaveFailed;
+    if (syncResult == 0 && closeResult == 0) {
+        result = [_fileStore saveStagedFileAtPath:upload->temporaryPath
                                   destinationPath:upload->finalPath
                                          fileName:upload->fileName
                                          fileType:upload->fileType
-                                        byteCount:upload->receivedByteCount
-                                     errorMessage:&saveError];
-    if (!saved) {
-        [self cancelLocked:saveError error:YES];
+                                        byteCount:upload->receivedByteCount];
+    }
+    if (result.status != 200) {
+        [self cancelLocked:result.message error:YES];
         [_sessionCondition unlock];
-        return 507;
+        return result;
     }
     [file setObject:@"done" forKey:@"state"];
     [_activeUploads removeObject:upload];
@@ -729,13 +794,13 @@ static NSString *ValidatedReceiveFileName(id value) {
                        error:NO];
     }
     [_sessionCondition unlock];
-    return 200;
+    return ReceiveOK;
 }
 
 - (void)receiveServer:(ReceiveServer *)server abortUpload:(id)upload {
     [_sessionCondition lock];
     if ([_activeUploads containsObject:upload]) {
-        [self cancelLocked:@"Receiving failed: the connection was interrupted." error:YES];
+        [self cancelLocked:ReceiveInterruptedMessage error:YES];
     }
     [_sessionCondition unlock];
 }

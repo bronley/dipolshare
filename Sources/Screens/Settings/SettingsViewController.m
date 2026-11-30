@@ -5,6 +5,7 @@
 #import "Sounds.h"
 #if DIPOLSHARE_DEV_TESTING
 #import "SplashScreenshotViewController.h"
+#import "ErrorTestingViewController.h"
 #import "LocalSendPadViewController.h"
 #endif
 
@@ -35,6 +36,14 @@ typedef enum {
     SettingsAboutRowVersion,
     SettingsAboutRowCount
 } SettingsAboutRow;
+
+#if DIPOLSHARE_DEV_TESTING
+typedef enum {
+    SettingsDevelopmentRowSplash,
+    SettingsDevelopmentRowErrorTesting,
+    SettingsDevelopmentRowCount
+} SettingsDevelopmentRow;
+#endif
 
 static const NSInteger RegenerateKeyAlertTag = 1001;
 static const NSInteger CreditLogoTag = 1002;
@@ -150,7 +159,7 @@ static const NSInteger CreditCaptionTag = 1003;
             return SettingsAboutRowCount;
 #if DIPOLSHARE_DEV_TESTING
         case SettingsSectionDevelopment:
-            return 1;
+            return SettingsDevelopmentRowCount;
 #endif
         default:
             return 0;
@@ -216,7 +225,8 @@ static const NSInteger CreditCaptionTag = 1003;
             break;
 #if DIPOLSHARE_DEV_TESTING
         case SettingsSectionDevelopment:
-            cell.textLabel.text = @"Splash screen screenshot";
+            cell.textLabel.text = indexPath.row == SettingsDevelopmentRowErrorTesting
+                ? @"Error testing" : @"Splash screen screenshot";
             cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             break;
@@ -330,7 +340,16 @@ static const NSInteger CreditCaptionTag = 1003;
             return;
 #if DIPOLSHARE_DEV_TESTING
         case SettingsSectionDevelopment:
-            [self showSplashScreenshot];
+            if (indexPath.row == SettingsDevelopmentRowErrorTesting) {
+                ErrorTestingViewController *testing = [[ErrorTestingViewController alloc] init];
+                if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                    testing.contentSizeForViewInPopover = self.contentSizeForViewInPopover;
+                }
+                [self.navigationController pushViewController:testing animated:YES];
+                [testing release];
+            } else {
+                [self showSplashScreenshot];
+            }
             return;
 #endif
         default:

@@ -182,7 +182,7 @@ static NSString *HTTPReasonPhrase(NSInteger status) {
 }
 
 static NSDictionary *ReadHTTPRequest(IncomingConnection *connection) {
-    connection->errorStatus = 400;
+    connection->readError.status = 400;
     NSString *line = [connection readLineUpToLength:MaximumRequestHeaderLength];
     if (line == nil) {
         return nil;
@@ -208,7 +208,7 @@ static NSDictionary *ReadHTTPRequest(IncomingConnection *connection) {
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
     while (YES) {
         if (total >= MaximumRequestHeaderLength) {
-            connection->errorStatus = 431;
+            connection->readError.status = 431;
             return nil;
         }
         line = [connection readLineUpToLength:MaximumRequestHeaderLength - total];
@@ -217,7 +217,7 @@ static NSDictionary *ReadHTTPRequest(IncomingConnection *connection) {
         }
         total += [line length] + 2;
         if (total > MaximumRequestHeaderLength) {
-            connection->errorStatus = 431;
+            connection->readError.status = 431;
             return nil;
         }
         if ([line length] == 0) {
@@ -251,7 +251,7 @@ static NSDictionary *ReadHTTPRequest(IncomingConnection *connection) {
     }
     NSString *expect = [headers objectForKey:@"expect"];
     if (expect != nil && ![[expect lowercaseString] isEqualToString:@"100-continue"]) {
-        connection->errorStatus = 417;
+        connection->readError.status = 417;
         return nil;
     }
     return [NSDictionary
@@ -267,8 +267,9 @@ static BOOL AppendRequestBodyData(IncomingConnection *connection, NSData *data,
         return NO;
     }
     if (upload != nil) {
-        if (![delegate receiveServer:connection->server upload:upload appendData:data]) {
-            connection->errorStatus = 422;
+        ReceiveResult result = [delegate receiveServer:connection->server upload:upload appendData:data];
+        if (result.status != 200) {
+            connection->readError = result;
             return NO;
         }
     } else {
@@ -284,7 +285,7 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
     unsigned long long remaining = [[request objectForKey:@"length"] unsignedLongLongValue], received = 0;
     BOOL chunked = [[request objectForKey:@"chunked"] boolValue];
     if (!chunked && remaining > limit) {
-        connection->errorStatus = 413;
+        connection->readError.status = 413;
         return NO;
     }
     while (YES) {
@@ -296,7 +297,7 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
                     return NO;
                 }
                 if (remaining > limit - received) {
-                    connection->errorStatus = 413;
+                    connection->readError.status = 413;
                     return NO;
                 }
                 if (remaining == 0) {
@@ -370,7 +371,7 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
         socket.socketDescriptor = -1;
         socket.wantsRead = YES;
         pendingData = [[NSMutableData alloc] init];
-        errorStatus = 400;
+        readError.status = 400;
     }
     return self;
 }
@@ -386,7 +387,7 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
     while (![server isInvalidated]) {
         NSTimeInterval remaining = deadline - [NSDate timeIntervalSinceReferenceDate];
         if (remaining <= 0) {
-            errorStatus = 408;
+            readError.status = 408;
             return NO;
         }
         fd_set reads, writes;
@@ -521,14 +522,17 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
     }
     return offset == [data length];
 }
+- (void)sendResult:(ReceiveResult)result {
+    NSData *body = result.status >= 400 && result.message == nil ? nil : ReceiveResultBody(result);
+    [self sendResponseWithStatus:result.status body:body];
+}
 - (void)sendResponseWithStatus:(NSInteger)status body:(NSData *)body {
     if (status < 200 || status > 599) {
         status = 500;
     }
     if (body == nil) {
-        NSDictionary *message = [NSDictionary dictionaryWithObject:HTTPReasonPhrase(status)
-                                                            forKey:@"message"];
-        body = [JSON dataWithJSONObject:message options:0 error:NULL];
+        ReceiveResult fallback = {status, HTTPReasonPhrase(status)};
+        body = ReceiveResultBody(fallback);
     }
     if (status == 204) {
         body = [NSData data];

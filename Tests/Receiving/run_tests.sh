@@ -6,7 +6,7 @@ project_directory=$(dirname -- "$(dirname -- "$test_directory")")
 temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/localsend-receiver-tests.XXXXXX")
 trap 'rm -rf "$temporary_directory"' EXIT HUP INT TERM
 
-clang -fno-objc-arc -fblocks -g -fsanitize=address,undefined \
+clang -DDIPOLSHARE_DEV_TESTING="${DEV_TESTING:-0}" -fno-objc-arc -fblocks -g -fsanitize=address,undefined \
     -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
     -I "$project_directory/Sources/Receiving" \
     -I "$project_directory/Sources/Networking" \

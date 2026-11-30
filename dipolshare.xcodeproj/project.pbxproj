@@ -15,6 +15,7 @@
 		F64100000000000000000000 = {isa = PBXBuildFile; fileRef = F64000000000000000000000; };
 		F64100000000000000000001 = {isa = PBXBuildFile; fileRef = F64000000000000000000001; };
 		F63100000000000000000001 = {isa = PBXBuildFile; fileRef = F63000000000000000000001; };
+		F63300000000000000000001 = {isa = PBXBuildFile; fileRef = F63200000000000000000001; };
 		F62100000000000000000001 = {isa = PBXBuildFile; fileRef = F62000000000000000000001; };
 		F62100000000000000000003 = {isa = PBXBuildFile; fileRef = F62000000000000000000003; };
 
@@ -475,7 +476,9 @@
 		F64000000000000000000000 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Default-Portrait~ipad.png"; sourceTree = "<group>"; };
 		F64000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Default-Landscape~ipad.png"; sourceTree = "<group>"; };
 		F63000000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Sources/Development/SplashScreenshotViewController.h; sourceTree = SOURCE_ROOT; };
+		F63200000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Sources/Development/ErrorTestingViewController.h; sourceTree = SOURCE_ROOT; };
 		F63000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Sources/Development/SplashScreenshotViewController.m; sourceTree = SOURCE_ROOT; };
+		F63200000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Sources/Development/ErrorTestingViewController.m; sourceTree = SOURCE_ROOT; };
 		F62000000000000000000000 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Sources/Application/UpdateChecker.h; sourceTree = SOURCE_ROOT; };
 		F62000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Sources/Application/UpdateChecker.m; sourceTree = SOURCE_ROOT; };
 		F62000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Sources/Application/UpdateManifest.h; sourceTree = SOURCE_ROOT; };
@@ -1124,6 +1127,7 @@
 			path = System/Library/Frameworks/AudioToolbox.framework;
 			sourceTree = SDKROOT;
 		};
+		86AE9712B943416D89E44270 /* ReceiveResult.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ReceiveResult.h; sourceTree = "<group>"; };
 		D2469E39D72729321E2DD064 /* ReceiveServer.h */ = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.c.h;
@@ -1727,7 +1731,9 @@
 			isa = PBXGroup;
 			children = (
 				F63000000000000000000000,
+				F63200000000000000000000,
 				F63000000000000000000001,
+				F63200000000000000000001,
 				F62000000000000000000000,
 				F62000000000000000000001,
 				F62000000000000000000002,
@@ -2011,6 +2017,7 @@
 				ADA5030E6BA559EA9A1B7780 /* HTTPSClient.m */,
 				3B59F73EA83C9A3FE131F95E /* IncomingConnection.h */,
 				1B8EF271A20152F91E27ED97 /* IncomingConnection.m */,
+				86AE9712B943416D89E44270 /* ReceiveResult.h */,
 				D2469E39D72729321E2DD064 /* ReceiveServer.h */,
 				33163537C68244EDBC716430 /* ReceiveServer.m */,
 			);
@@ -2266,6 +2273,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				F63100000000000000000001,
+				F63300000000000000000001,
 				F62100000000000000000001,
 				F62100000000000000000003,
 				5E808F30930C2634BD422AE6 /* Discovery+Identity.m in Sources */,

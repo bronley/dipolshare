@@ -15,7 +15,7 @@ typedef struct {
     NSString *address;
     NSString *peerFingerprint;
     NSMutableData *pendingData;
-    NSInteger errorStatus;
+    ReceiveResult readError;
     BOOL waitingForResponse;
     ReceiveServer *server; // Worker retains the server through its NSThread target.
 }
@@ -23,6 +23,7 @@ typedef struct {
 - (NSData *)readDataUpToLength:(NSUInteger)limit;
 - (NSString *)readLineUpToLength:(NSUInteger)limit;
 - (BOOL)writeData:(NSData *)data;
+- (void)sendResult:(ReceiveResult)result;
 - (void)sendResponseWithStatus:(NSInteger)status body:(NSData *)body;
 - (BOOL)startTLS:(SecIdentityRef)identity;
 - (BOOL)isOpen;

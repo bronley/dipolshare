@@ -46,9 +46,9 @@
     beginUploadToTarget:(NSString *)target
                 headers:(NSDictionary *)headers
                    peer:(NSDictionary *)peer
-            errorStatus:(NSInteger *)status {
+            result:(ReceiveResult *)result {
     if (![target hasPrefix:@"/api/localsend/v2/upload?token=ok&size="]) {
-        *status = 403;
+        *result = ReceiveUnauthorized;
         return nil;
     }
     unsigned long long length = [[[target componentsSeparatedByString:@"size="] lastObject] longLongValue];
@@ -59,21 +59,21 @@
                                                              [NSNumber numberWithUnsignedLongLong:length],
                                                              @"length", nil];
 }
-- (BOOL)receiveServer:(ReceiveServer *)server upload:(id)upload appendData:(NSData *)data {
+- (ReceiveResult)receiveServer:(ReceiveServer *)server upload:(id)upload appendData:(NSData *)data {
     @synchronized(self) {
         _maxBlock = MAX(_maxBlock, [data length]);
     }
     NSMutableData *accumulated = [upload objectForKey:@"data"];
     [accumulated appendData:data];
-    return [accumulated length] <= [[upload objectForKey:@"length"] unsignedLongLongValue];
+    return [accumulated length] <= [[upload objectForKey:@"length"] unsignedLongLongValue]
+               ? ReceiveOK : ReceiveSizeMismatch;
 }
-- (NSInteger)receiveServer:(ReceiveServer *)server finishUpload:(id)upload {
+- (ReceiveResult)receiveServer:(ReceiveServer *)server finishUpload:(id)upload {
     @synchronized(self) {
         _finished++;
     }
     return [[upload objectForKey:@"data"] length] == [[upload objectForKey:@"length"] unsignedLongLongValue]
-               ? 200
-               : 422;
+               ? ReceiveOK : ReceiveIncomplete;
 }
 - (void)receiveServer:(ReceiveServer *)server abortUpload:(id)upload {
     @synchronized(self) {

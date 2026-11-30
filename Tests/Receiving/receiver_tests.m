@@ -1,6 +1,17 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <pthread.h>
+#import <unistd.h>
+#import <errno.h>
+
+static int simulatedWriteError;
+static ssize_t TestWrite(int fd, const void *bytes, size_t length) {
+    if (simulatedWriteError != 0) {
+        errno = simulatedWriteError;
+        return -1;
+    }
+    return write(fd, bytes, length);
+}
 
 static NSString *testRunDirectory;
 static NSString *testRootDirectory;
@@ -13,7 +24,9 @@ static NSArray *TestSearchDirectories(NSSearchPathDirectory directory, NSSearchP
 }
 #define NSSearchPathForDirectoriesInDomains TestSearchDirectories
 #import "ReceivedFileStore.m"
+#define write TestWrite
 #import "Receiver.m"
+#undef write
 #undef NSSearchPathForDirectoriesInDomains
 
 static int checks, failures;
@@ -33,8 +46,8 @@ static void Pump(void) {
 }
 @end
 @implementation TestReceiver
-- (BOOL)hasSpaceLocked:(unsigned long long)size {
-    return !noSpace;
+- (ReceiveResult)checkSpaceLocked:(unsigned long long)size {
+    return noSpace ? ReceiveInsufficientSpace : ReceiveOK;
 }
 @end
 
@@ -70,6 +83,13 @@ static NSDictionary *Request(Receiver *receiver, NSString *target, NSDictionary 
 }
 static NSInteger Status(NSDictionary *response) {
     return [[response objectForKey:@"status"] integerValue];
+}
+
+static BOOL HasError(NSDictionary *response, NSInteger status, NSString *message) {
+    NSData *body = [response objectForKey:@"body"];
+    if (Status(response) != status || ![body length]) return NO;
+    NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    return [payload isEqual:@{@"message" : message}];
 }
 
 @interface TestConnectionServer : NSObject {
@@ -213,12 +233,12 @@ static NSString *Target(NSDictionary *session, NSString *fileId) {
                                       session[@"sessionId"], fileId, session[@"files"][fileId]];
 }
 static id Begin(Receiver *receiver, NSDictionary *session, NSString *fileId, NSString *length,
-                NSInteger *status) {
+                ReceiveResult *result) {
     return [receiver receiveServer:nil
                beginUploadToTarget:Target(session, fileId)
                            headers:length ? @{@"content-length" : length} : @{}
                               peer:Peer()
-                       errorStatus:status];
+                       result:result];
 }
 static NSString *Hash(NSData *data) {
     unsigned char hash[32];
@@ -243,6 +263,56 @@ static TestReceiver *MakeReceiver(NSString *suite) {
     return receiver;
 }
 
+#if DIPOLSHARE_DEV_TESTING
+static void CheckDeveloperErrorTests(void) {
+    TestReceiver *receiver = MakeReceiver(@"developer-errors");
+    NSDictionary *files = @{@"one" : File(@"one", @"test.txt", 3, nil)};
+    NSDictionary *offer = Payload(files);
+    NSString *prepare = @"/api/localsend/v2/prepare-upload";
+    NSData *content = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+
+    [receiver setTestResult:ReceiveInsufficientSpace forStage:ReceiveTestOffer];
+    Request(receiver, prepare, Payload(@{}), Peer());
+    Check([receiver pendingErrorTest].stage == ReceiveTestOffer, @"invalid offer preserves armed test");
+    Check(HasError(Request(receiver, prepare, offer, Peer()), 507, ReceiveInsufficientSpace.message) &&
+          [receiver pendingErrorTest].stage == ReceiveTestOff && [receiver pendingRequest] == nil,
+          @"test offer returns the selected error once, before approval");
+
+    [receiver setTestResult:ReceiveStagingFailed forStage:ReceiveTestUploadStart];
+    NSDictionary *session = Accept(receiver, files);
+    ReceiveResult result;
+    Begin(receiver, session, @"one", @"1", &result);
+    Check(result.status == 400 && [receiver pendingErrorTest].stage == ReceiveTestUploadStart,
+          @"invalid upload preserves armed start test");
+    id upload = Begin(receiver, session, @"one", @"3", &result);
+    Check(upload == nil && result.status == 507 && [result.message isEqual:ReceiveStagingFailed.message] &&
+          [receiver pendingErrorTest].stage == ReceiveTestOff && StagedCount() == 0,
+          @"test at upload start returns error and releases session");
+
+    [receiver setTestResult:ReceiveIndexFailed forStage:ReceiveTestUploadFinish];
+    session = Accept(receiver, files);
+    upload = Begin(receiver, session, @"one", @"3", &result);
+    [receiver receiveServer:nil upload:upload appendData:content];
+    result = [receiver receiveServer:nil finishUpload:upload];
+    Check(result.status == 507 && [result.message isEqual:ReceiveIndexFailed.message] &&
+          [receiver pendingErrorTest].stage == ReceiveTestOff && ![[receiver receivedFiles] count] && !StagedCount(),
+          @"test at completion cleans up without publishing a file");
+
+    [receiver setTestResult:ReceiveChecksumMismatch forStage:ReceiveTestUploadFinish];
+    session = Accept(receiver, files);
+    upload = Begin(receiver, session, @"one", @"3", &result);
+    [receiver receiveServer:nil upload:upload appendData:content];
+    Check([receiver receiveServer:nil finishUpload:upload].status == 422 && !StagedCount(),
+          @"simulated checksum mismatch allows a retry");
+    [receiver setTestResult:ReceiveWriteFailed forStage:ReceiveTestUploadFinish];
+    [receiver setTestResult:ReceiveOK forStage:ReceiveTestOff];
+    upload = Begin(receiver, session, @"one", @"3", &result);
+    [receiver receiveServer:nil upload:upload appendData:content];
+    Check([receiver receiveServer:nil finishUpload:upload].status == 200 && [[receiver receivedFiles] count] == 1,
+          @"retry succeeds after clearing a pending test");
+}
+#endif
+
 int main(int argc, const char **argv) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     if (argc != 2) {
@@ -252,7 +322,7 @@ int main(int argc, const char **argv) {
     testRunDirectory = [NSString stringWithUTF8String:argv[1]];
     TestReceiver *r = MakeReceiver(@"primary");
     NSDictionary *peer = Peer();
-    NSInteger status;
+    ReceiveResult result;
     NSData *abc = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *files = @{@"one" : File(@"one", @"hello.txt", 3, nil)};
     PrepareTask *task = [[PrepareTask alloc] initWithReceiver:r payload:Payload(files) peer:peer];
@@ -279,50 +349,50 @@ int main(int argc, const char **argv) {
              beginUploadToTarget:Target(session, @"one")
                          headers:@{}
                             peer:wrong
-                     errorStatus:&status];
-    Check(upload == nil && status == 403, @"wrong sender IP cannot upload");
+                     result:&result];
+    Check(upload == nil && result.status == 403, @"wrong sender IP cannot upload");
     wrong[@"address"] = peer[@"address"];
     wrong[@"fingerprint"] = @"other";
     upload = [r receiveServer:nil
           beginUploadToTarget:Target(session, @"one")
                       headers:@{}
                          peer:wrong
-                  errorStatus:&status];
-    Check(upload == nil && status == 403, @"wrong certificate cannot upload");
+                  result:&result];
+    Check(upload == nil && result.status == 403, @"wrong certificate cannot upload");
     upload = [r receiveServer:nil
           beginUploadToTarget:[Target(session, @"one") stringByAppendingString:@"x"]
                       headers:@{}
                          peer:peer
-                  errorStatus:&status];
-    Check(upload == nil && status == 403, @"wrong token cannot upload");
+                  result:&result];
+    Check(upload == nil && result.status == 403, @"wrong token cannot upload");
     NSString *wrongSession =
         [Target(session, @"one") stringByReplacingOccurrencesOfString:session[@"sessionId"]
                                                            withString:@"wrong-session"];
-    upload = [r receiveServer:nil beginUploadToTarget:wrongSession headers:@{} peer:peer errorStatus:&status];
-    Check(upload == nil && status == 403, @"wrong session ID cannot upload");
+    upload = [r receiveServer:nil beginUploadToTarget:wrongSession headers:@{} peer:peer result:&result];
+    Check(upload == nil && result.status == 403, @"wrong session ID cannot upload");
     upload = [r receiveServer:nil
           beginUploadToTarget:[Target(session, @"one") stringByAppendingString:@"&fileId=one"]
                       headers:@{}
                          peer:peer
-                  errorStatus:&status];
-    Check(upload == nil && status == 400, @"duplicate query parameters rejected");
-    upload = Begin(r, session, @"one", @"2", &status);
-    Check(upload == nil && status == 400, @"mismatching Content-Length rejected before opening file");
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
-    Check(upload != nil && status == 200 && StagedCount() == 1, @"authenticated upload begins staging");
-    id duplicate = Begin(r, session, @"one", @"3", &status);
-    Check(duplicate == nil && status == 409, @"simultaneous duplicate upload rejected");
-    Check([r receiveServer:nil upload:upload appendData:[abc subdataWithRange:NSMakeRange(0, 1)]] &&
-              [r receiveServer:nil upload:upload appendData:[abc subdataWithRange:NSMakeRange(1, 2)]],
+                  result:&result];
+    Check(upload == nil && result.status == 400, @"duplicate query parameters rejected");
+    upload = Begin(r, session, @"one", @"2", &result);
+    Check(upload == nil && result.status == 400, @"mismatching Content-Length rejected before opening file");
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
+    Check(upload != nil && result.status == 200 && StagedCount() == 1, @"authenticated upload begins staging");
+    id duplicate = Begin(r, session, @"one", @"3", &result);
+    Check(duplicate == nil && result.status == 409, @"simultaneous duplicate upload rejected");
+    Check([r receiveServer:nil upload:upload appendData:[abc subdataWithRange:NSMakeRange(0, 1)]].status == 200 &&
+              [r receiveServer:nil upload:upload appendData:[abc subdataWithRange:NSMakeRange(1, 2)]].status == 200,
           @"segmented body writes succeed");
-    Check([r receiveServer:nil finishUpload:upload] == 200, @"exact length file finishes");
+    Check([r receiveServer:nil finishUpload:upload].status == 200, @"exact length file finishes");
     [upload release];
     NSDictionary *saved = [[r receivedFiles] lastObject];
     Check([[NSData dataWithContentsOfFile:saved[@"path"]] isEqual:abc] && StagedCount() == 0,
           @"saved content exact and staging cleaned");
     Check([r unseenReceivedFileCount] == 1, @"completed file is unseen until Received opens");
-    upload = Begin(r, session, @"one", @"3", &status);
-    Check(upload == nil && status == 403, @"completed session token cannot replay");
+    upload = Begin(r, session, @"one", @"3", &result);
+    Check(upload == nil && result.status == 403, @"completed session token cannot replay");
     TestReceiver *reopened = [[[TestReceiver alloc] init] autorelease];
     Check([[reopened receivedFiles] count] == 1 &&
               [[[reopened receivedFiles] lastObject][@"name"] isEqual:@"hello.txt"],
@@ -344,6 +414,12 @@ int main(int argc, const char **argv) {
                   stringByAppendingString:[name stringByReplacingOccurrencesOfString:@"\n"
                                                                           withString:@"\\n"]]);
     }
+    NSDictionary *folder = Payload(@{@"one" : File(@"one", @"folder/file", 0, nil)});
+    Check(HasError(Request(r, @"/api/localsend/v2/prepare-upload", folder, peer),
+                   400, @"DipolShare can’t receive folders."), @"folder offer explains the restriction");
+    NSDictionary *largeOffer = Payload(@{@"one" : File(@"one", @"x", 68719476737ULL, nil)});
+    Check(HasError(Request(r, @"/api/localsend/v2/prepare-upload", largeOffer, peer),
+                   400, @"Transfer exceeds 64 GiB."), @"oversized offer explains the transfer limit");
     NSMutableDictionary *badFile = [[File(@"one", @"x", 0, nil) mutableCopy] autorelease];
     for (id badSize in @[ @(-1), @0.5, @YES, @68719476737ULL, @"2" ]) {
         badFile[@"size"] = badSize;
@@ -361,44 +437,44 @@ int main(int argc, const char **argv) {
           @"plaintext receive request rejected");
 
     session = Accept(r, @{@"one" : File(@"one", @"empty", 0, nil)});
-    upload = [Begin(r, session, @"one", @"0", &status) retain];
-    Check(upload != nil && [r receiveServer:nil finishUpload:upload] == 200, @"zero-byte file completes");
+    upload = [Begin(r, session, @"one", @"0", &result) retain];
+    Check(upload != nil && [r receiveServer:nil finishUpload:upload].status == 200, @"zero-byte file completes");
     [upload release];
 
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"ab" length:2]];
-    Check([r receiveServer:nil finishUpload:upload] == 400 && StagedCount() == 0,
+    Check([r receiveServer:nil finishUpload:upload].status == 400 && StagedCount() == 0,
           @"truncated body rejected and partial removed");
     [upload release];
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", nil, &status) retain];
-    Check(![r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"abcd" length:4]] &&
+    upload = [Begin(r, session, @"one", nil, &result) retain];
+    Check([r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"abcd" length:4]].status == 400 &&
               StagedCount() == 0,
           @"oversized stream rejected and partial removed");
     [upload release];
 
     session = Accept(r, @{@"one" : File(@"one", @"hashed", 3, Hash(abc))});
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"bad" length:3]];
-    Check([r receiveServer:nil finishUpload:upload] == 422 && StagedCount() == 0,
+    Check([r receiveServer:nil finishUpload:upload].status == 422 && StagedCount() == 0,
           @"SHA256 mismatch returns422 without saving");
     [upload release];
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
-    Check(upload != nil && [r receiveServer:nil upload:upload appendData:abc] &&
-              [r receiveServer:nil finishUpload:upload] == 200,
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
+    Check(upload != nil && [r receiveServer:nil upload:upload appendData:abc].status == 200 &&
+              [r receiveServer:nil finishUpload:upload].status == 200,
           @"checksum retry uses same credentials and succeeds");
     [upload release];
     session = Accept(r, @{@"one" : File(@"one", @"hashed-again", 3, Hash(abc))});
     BOOL mismatchRetries = YES;
     for (int i = 0; i < 3; i++) {
-        upload = [Begin(r, session, @"one", @"3", &status) retain];
+        upload = [Begin(r, session, @"one", @"3", &result) retain];
         mismatchRetries &= upload != nil;
         [r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"bad" length:3]];
-        mismatchRetries &= [r receiveServer:nil finishUpload:upload] == 422;
+        mismatchRetries &= [r receiveServer:nil finishUpload:upload].status == 422;
         [upload release];
     }
-    Check(mismatchRetries && Begin(r, session, @"one", @"3", &status) == nil && StagedCount() == 0,
+    Check(mismatchRetries && Begin(r, session, @"one", @"3", &result) == nil && StagedCount() == 0,
           @"checksum retry limit stops after three failures");
 
     task = [[PrepareTask alloc] initWithReceiver:r payload:Payload(files) peer:peer];
@@ -437,29 +513,29 @@ int main(int argc, const char **argv) {
     [r respondToRequest:replacementId accept:NO];
     Check(Status(Join(task)) == 403, @"replacement session responds normally after old EOF");
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:[NSData dataWithBytes:"a" length:1]];
     Check(Status(Request(r, @"/api/localsend/v2/cancel", nil, peer)) == 403,
           @"accepted session requires cancellation ID");
     NSString *cancel = [@"/api/localsend/v2/cancel?sessionId=" stringByAppendingString:session[@"sessionId"]];
     Check(Status(Request(r, cancel, nil, peer)) == 200 && StagedCount() == 0 &&
-              ![r receiveServer:nil upload:upload appendData:abc],
+              [r receiveServer:nil upload:upload appendData:abc].status == 403,
           @"authenticated cancellation closes active upload");
     NSDictionary *newSession = Accept(r, files);
     [r receiveServer:nil abortUpload:upload];
     [upload release];
-    upload = [Begin(r, newSession, @"one", @"3", &status) retain];
+    upload = [Begin(r, newSession, @"one", @"3", &result) retain];
     Check(upload != nil, @"stale aborted worker cannot cancel newer session");
     [r cancelCurrentTransfer];
     [upload release];
 
     session = Accept(r, @{@"a" : File(@"a", @"same.txt", 3, nil), @"b" : File(@"b", @"same.txt", 3, nil)});
-    id a = [Begin(r, session, @"a", @"3", &status) retain],
-       b = [Begin(r, session, @"b", @"3", &status) retain];
-    BOOL multi = a != nil && b != nil && [r receiveServer:nil upload:a appendData:abc] &&
-                 [r receiveServer:nil upload:b appendData:[NSData dataWithBytes:"def" length:3]];
-    multi &= [r receiveServer:nil finishUpload:b] == 200;
-    multi &= [r receiveServer:nil finishUpload:a] == 200;
+    id a = [Begin(r, session, @"a", @"3", &result) retain],
+       b = [Begin(r, session, @"b", @"3", &result) retain];
+    BOOL multi = a != nil && b != nil && [r receiveServer:nil upload:a appendData:abc].status == 200 &&
+                 [r receiveServer:nil upload:b appendData:[NSData dataWithBytes:"def" length:3]].status == 200;
+    multi &= [r receiveServer:nil finishUpload:b].status == 200;
+    multi &= [r receiveServer:nil finishUpload:a].status == 200;
     NSArray *history = [r receivedFiles];
     Check(multi && ![history[0][@"path"] isEqual:history[1][@"path"]] &&
               [[NSData dataWithContentsOfFile:history[0][@"path"]] isEqual:abc] &&
@@ -478,52 +554,73 @@ int main(int argc, const char **argv) {
     [r respondToRequest:pending[@"requestId"] accept:YES];
     NSDictionary *response = Join(task);
     session = [NSJSONSerialization JSONObjectWithData:response[@"body"] options:0 error:NULL];
-    upload = [Begin(r, session, @"one", [NSString stringWithFormat:@"%llu", large], &status) retain];
+    upload = [Begin(r, session, @"one", [NSString stringWithFormat:@"%llu", large], &result) retain];
     Check(upload != nil && ((IncomingUpload *)upload)->expectedByteCount == large,
           @"upload expected-byte counter preserves64bit size");
     [r cancelCurrentTransfer];
     [upload release];
 
     r->noSpace = YES;
-    Check(Status(Request(r, @"/api/localsend/v2/prepare-upload", Payload(files), peer)) == 507,
+    Check(HasError(Request(r, @"/api/localsend/v2/prepare-upload", Payload(files), peer),
+                   507, @"Receiver has insufficient space."),
           @"insufficient storage rejects offer");
     r->noSpace = NO;
     task = [[PrepareTask alloc] initWithReceiver:r payload:Payload(files) peer:peer];
     pending = Pending(task);
     r->noSpace = YES;
     [r respondToRequest:pending[@"requestId"] accept:YES];
-    Check(Status(Join(task)) == 403, @"storage rechecked at approval");
+    Check(HasError(Join(task), 507, @"Receiver has insufficient space."), @"storage rechecked at approval");
     r->noSpace = NO;
     session = Accept(r, files);
     r->noSpace = YES;
-    Check(Begin(r, session, @"one", @"3", &status) == nil && status == 507,
+    Check(Begin(r, session, @"one", @"3", &result) == nil && result.status == 507 &&
+              [result.message isEqual:@"Receiver has insufficient space."],
           @"storage rechecked before upload");
     r->noSpace = NO;
     [r cancelCurrentTransfer];
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r stop];
-    Check(StagedCount() == 0 && ![r receiveServer:nil upload:upload appendData:abc] &&
+    Check(StagedCount() == 0 && [r receiveServer:nil upload:upload appendData:abc].status == 403 &&
               Status(Request(r, @"/api/localsend/v2/prepare-upload", Payload(files), peer)) == 503,
           @"stop interrupts and cleans upload; rejects new offers");
     [upload release];
     NSUInteger preserved = [[r receivedFiles] count];
     Check(preserved == 5, @"cancel/failure/stop preserve all five completed files");
 
+    r = MakeReceiver(@"write-failure");
+    for (NSNumber *errorNumber in @[@(ENOSPC), @(EIO)]) {
+        session = Accept(r, files);
+        upload = [Begin(r, session, @"one", @"3", &result) retain];
+        simulatedWriteError = [errorNumber intValue];
+        result = [r receiveServer:nil upload:upload appendData:abc];
+        simulatedWriteError = 0;
+        if ([errorNumber intValue] == ENOSPC) {
+            Check(result.status == 507 && [result.message isEqual:@"Receiver has insufficient space."],
+                  @"disk full while writing reports storage failure");
+        } else {
+            Check(result.status == 500 && [result.message isEqual:@"Couldn’t write the file."],
+                  @"I/O failure while writing reports write failure");
+        }
+        Check(StagedCount() == 0, @"failed write discards the partial file");
+        [upload release];
+    }
+
     r = MakeReceiver(@"storage-failure");
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:abc];
     [[NSFileManager defaultManager]
         removeItemAtPath:[testRootDirectory stringByAppendingPathComponent:@"Documents/Received"]
                    error:NULL];
-    Check([r receiveServer:nil finishUpload:upload] == 507 && [[r receivedFiles] count] == 0 &&
+    result = [r receiveServer:nil finishUpload:upload];
+    Check(result.status == 507 && [result.message isEqual:@"Couldn’t save the file."] && [[r receivedFiles] count] == 0 &&
               StagedCount() == 0,
           @"destination disappearance fails cleanly without publishing file");
     [upload release];
     r = MakeReceiver(@"index-failure");
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:abc];
     [[NSFileManager defaultManager]
               createDirectoryAtPath:[testRootDirectory stringByAppendingPathComponent:
@@ -531,7 +628,8 @@ int main(int argc, const char **argv) {
         withIntermediateDirectories:NO
                          attributes:nil
                               error:NULL];
-    Check([r receiveServer:nil finishUpload:upload] == 507 && [[r receivedFiles] count] == 0 &&
+    result = [r receiveServer:nil finishUpload:upload];
+    Check(result.status == 507 && [result.message isEqual:@"Couldn’t update the received-files list."] && [[r receivedFiles] count] == 0 &&
               StagedCount() == 0 &&
               [[[NSFileManager defaultManager]
                   contentsOfDirectoryAtPath:[testRootDirectory
@@ -572,11 +670,11 @@ int main(int argc, const char **argv) {
         NSString *photoId = ids[i];
         NSData *content = contents[i];
         upload = [Begin(r, session, photoId,
-                        [NSString stringWithFormat:@"%lu", (unsigned long)[content length]], &status) retain];
-        allPhotos &= upload != nil && status == 200;
+                        [NSString stringWithFormat:@"%lu", (unsigned long)[content length]], &result) retain];
+        allPhotos &= upload != nil && result.status == 200;
         if (upload != nil) {
-            allPhotos &= [r receiveServer:nil upload:upload appendData:content];
-            allPhotos &= [r receiveServer:nil finishUpload:upload] == 200;
+            allPhotos &= [r receiveServer:nil upload:upload appendData:content].status == 200;
+            allPhotos &= [r receiveServer:nil finishUpload:upload].status == 200;
             [upload release];
         }
         if (i < 2) {
@@ -624,10 +722,10 @@ int main(int argc, const char **argv) {
     [manager removeItemAtPath:protectedParent error:NULL];
     [manager moveItemAtPath:movedParent toPath:protectedParent error:NULL];
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     failedDeletes = [r deleteReceivedFilesAtPaths:@[protectedPath] errorMessage:&deleteError];
     Check([failedDeletes count] == 0 && [[r receivedFiles] count] == 0 && StagedCount() == 1 &&
-          [r receiveServer:nil upload:upload appendData:abc] && [r receiveServer:nil finishUpload:upload] == 200,
+          [r receiveServer:nil upload:upload appendData:abc].status == 200 && [r receiveServer:nil finishUpload:upload].status == 200,
           @"deleting received files leaves an in-progress upload intact");
     [upload release];
     NSString *lastPath = [[[r receivedFiles] objectAtIndex:0] objectForKey:@"path"];
@@ -638,7 +736,7 @@ int main(int argc, const char **argv) {
     Check([[r deleteReceivedFilesAtPaths:@[] errorMessage:&deleteError] count] == 0 && deleteError == nil,
           @"empty deletion is harmless");
     session = Accept(r, files);
-    upload = [Begin(r, session, @"one", @"3", &status) retain];
+    upload = [Begin(r, session, @"one", @"3", &result) retain];
     [r receiveServer:nil upload:upload appendData:abc];
     [r receiveServer:nil finishUpload:upload];
     [upload release];
@@ -665,6 +763,9 @@ int main(int argc, const char **argv) {
     Check([[afterDelete receivedFiles] count] == 0 && [afterDelete unseenReceivedFileCount] == 0,
           @"stale persisted entries cannot resurrect deleted files on restart");
     Pump();
+#if DIPOLSHARE_DEV_TESTING
+    CheckDeveloperErrorTests();
+#endif
     printf("RESULT %d checks, %d failures\n", checks, failures);
     [pool drain];
     return failures ? 1 : 0;
