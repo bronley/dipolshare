@@ -531,7 +531,7 @@ static BOOL ReadHTTPRequestBody(IncomingConnection *connection, NSDictionary *re
         status = 500;
     }
     if (body == nil) {
-        ReceiveResult fallback = {status, HTTPReasonPhrase(status)};
+        ReceiveResult fallback = {status, HTTPReasonPhrase(status), nil};
         body = ReceiveResultBody(fallback);
     }
     if (status == 204) {

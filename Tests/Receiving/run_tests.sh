@@ -13,7 +13,9 @@ clang -DDIPOLSHARE_DEV_TESTING="${DEV_TESTING:-0}" -fno-objc-arc -fblocks -g -fs
     -I "$project_directory/Sources/Security" \
     -I "$project_directory/Sources/Shared" \
     -I "$project_directory/Vendor/JSONKit" \
+    "$test_directory/receiver_storage_tests.m" \
     "$test_directory/receiver_tests.m" \
+    "$test_directory/ReceiverTestSupport.m" \
     "$project_directory/Sources/Shared/JSON.m" \
     "$project_directory/Vendor/JSONKit/JSONKit.m" \
     -framework Foundation -framework Security \

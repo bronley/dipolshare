@@ -288,7 +288,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
             [self postNotification:ReceiveRequestNotification info:nil];
         } else {
             [_currentSession setObject:ReceiveErrorResponse(decision) forKey:@"decisionResponse"];
-            [self cancelLocked:decision.message error:accept];
+            [self cancelLocked:ReceiveLocalMessage(decision) error:accept];
         }
     }
     [_sessionCondition unlock];
@@ -516,7 +516,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
 #if DIPOLSHARE_DEV_TESTING
     ReceiveResult test = [self consumeTestForStageLocked:ReceiveTestOffer];
     if (test.status != 200) {
-        [self progressLocked:test.message active:NO error:YES];
+        [self progressLocked:ReceiveLocalMessage(test) active:NO error:YES];
         return ReceiveErrorResponse(test);
     }
 #endif
@@ -554,7 +554,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         if (response == nil) {
             ReceiveResult result = _currentSession == session ? ReceiveExpired : ReceiveEnded;
             response = ReceiveErrorResponse(result);
-            if (_currentSession == session) [self cancelLocked:result.message error:NO];
+            if (_currentSession == session) [self cancelLocked:ReceiveLocalMessage(result) error:NO];
         }
     }
     [session release];
@@ -623,7 +623,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
 #if DIPOLSHARE_DEV_TESTING
     *result = [self consumeTestForStageLocked:ReceiveTestUploadStart];
     if (result->status != 200) {
-        [self cancelLocked:result->message error:YES];
+        [self cancelLocked:ReceiveLocalMessage(*result) error:YES];
         [_sessionCondition unlock];
         return nil;
     }
@@ -667,7 +667,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         return ReceiveEnded;
     }
     if ([data length] > upload->expectedByteCount - upload->receivedByteCount) {
-        [self cancelLocked:ReceiveSizeMismatch.message error:YES];
+        [self cancelLocked:ReceiveLocalMessage(ReceiveSizeMismatch) error:YES];
         [_sessionCondition unlock];
         return ReceiveSizeMismatch;
     }
@@ -680,7 +680,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         }
         if (written <= 0) {
             ReceiveResult failure = written < 0 && errno == ENOSPC ? ReceiveInsufficientSpace : ReceiveWriteFailed;
-            [self cancelLocked:failure.message error:YES];
+            [self cancelLocked:ReceiveLocalMessage(failure) error:YES];
             [_sessionCondition unlock];
             return failure;
         }
@@ -716,7 +716,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         return ReceiveEnded;
     }
     if (upload->receivedByteCount != upload->expectedByteCount) {
-        [self cancelLocked:ReceiveIncomplete.message error:YES];
+        [self cancelLocked:ReceiveLocalMessage(ReceiveIncomplete) error:YES];
         [_sessionCondition unlock];
         return ReceiveIncomplete;
     }
@@ -735,7 +735,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         if (test.status == ReceiveChecksumMismatch.status) {
             checksumMismatch = YES;
         } else if (test.status != 200) {
-            [self cancelLocked:test.message error:YES];
+            [self cancelLocked:ReceiveLocalMessage(test) error:YES];
             [_sessionCondition unlock];
             return test;
         }
@@ -754,7 +754,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
         [file setObject:@"waiting" forKey:@"state"];
         [_activeUploads removeObject:upload];
         if (attempts >= 3) {
-            [self cancelLocked:ReceiveChecksumMismatch.message error:YES];
+            [self cancelLocked:ReceiveLocalMessage(ReceiveChecksumMismatch) error:YES];
         }
         [_sessionCondition unlock];
         return ReceiveChecksumMismatch;
@@ -771,7 +771,7 @@ static ReceiveResult CheckReceiveFileName(id name) {
                                         byteCount:upload->receivedByteCount];
     }
     if (result.status != 200) {
-        [self cancelLocked:result.message error:YES];
+        [self cancelLocked:ReceiveLocalMessage(result) error:YES];
         [_sessionCondition unlock];
         return result;
     }

@@ -84,7 +84,7 @@ static ReceiveResult ResultAtIndexPath(NSIndexPath *path) {
     }
     ReceiveErrorTest pending = [[Receiver sharedReceiver] pendingErrorTest];
     ReceiveResult result = ResultAtIndexPath(path);
-    cell.textLabel.text = result.message ?: @"Off";
+    cell.textLabel.text = ReceiveLocalMessage(result) ?: @"Off";
     cell.detailTextLabel.text = result.message ? [NSString stringWithFormat:@"HTTP %ld", (long)result.status] : nil;
     BOOL selected = pending.stage == path.section &&
                     (path.section == ReceiveTestOff || [result.message isEqual:pending.result.message]);
