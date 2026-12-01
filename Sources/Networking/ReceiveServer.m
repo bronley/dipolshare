@@ -113,7 +113,7 @@ static NSString *const CurrentConnectionThreadKey = @"LocalSendReceiveServer.cur
         [connection->activity setStage:@"Reading HTTP request"];
         NSDictionary *request = [connection readRequest];
         if (request == nil) {
-            [connection sendResponseWithStatus:connection->errorStatus body:nil];
+            [connection sendResult:connection->readError];
             goto finished;
         }
         NSString *method = [request objectForKey:@"method"], *target = [request objectForKey:@"target"];
@@ -123,7 +123,7 @@ static NSString *const CurrentConnectionThreadKey = @"LocalSendReceiveServer.cur
             ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/localsend/v2/info"]) ||
             ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/localsend/v2/register"]);
         if (!secure && !metadata) {
-            [connection sendResponseWithStatus:426 body:nil];
+            [connection sendResult:ReceiveHTTPSRequired];
             goto finished;
         }
         NSMutableDictionary *peer = [NSMutableDictionary
@@ -140,7 +140,7 @@ static NSString *const CurrentConnectionThreadKey = @"LocalSendReceiveServer.cur
                 [connection sendResponseWithStatus:411 body:nil];
                 goto finished;
             }
-            NSInteger status = 403;
+            ReceiveResult result = ReceiveUnauthorized;
             if ([self isInvalidated]) {
                 goto finished;
             }
@@ -148,9 +148,9 @@ static NSString *const CurrentConnectionThreadKey = @"LocalSendReceiveServer.cur
                           beginUploadToTarget:target
                                       headers:headers
                                          peer:peer
-                                  errorStatus:&status] retain];
+                                  result:&result] retain];
             if (upload == nil) {
-                [connection sendResponseWithStatus:status body:nil];
+                [connection sendResult:result];
                 goto finished;
             }
         } else if (![[request objectForKey:@"chunked"] boolValue] &&
@@ -166,18 +166,18 @@ static NSString *const CurrentConnectionThreadKey = @"LocalSendReceiveServer.cur
         }
         NSMutableData *body = isUpload ? nil : [NSMutableData data];
         if (![connection readRequestBody:request intoData:body delegate:delegate upload:upload]) {
-            [connection sendResponseWithStatus:connection->errorStatus body:nil];
+            [connection sendResult:connection->readError];
             goto finished;
         }
         if ([self isInvalidated]) {
             goto finished;
         }
         if (isUpload) {
-            NSInteger status = [delegate receiveServer:self finishUpload:upload];
+            ReceiveResult result = [delegate receiveServer:self finishUpload:upload];
             // Finish owns final commit/error cleanup. Abort is reserved for incomplete input.
             [upload release];
             upload = nil;
-            [connection sendResponseWithStatus:status body:[NSData data]];
+            [connection sendResult:result];
         } else {
             connection->waitingForResponse = YES;
             NSDictionary *response = [delegate receiveServer:self

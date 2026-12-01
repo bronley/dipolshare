@@ -65,12 +65,16 @@ static const unsigned long long ReservedFreeStorage = 16ULL * 1024ULL * 1024ULL;
     }
 }
 
-- (BOOL)hasSpaceForByteCount:(unsigned long long)byteCount {
+- (ReceiveResult)checkSpaceForByteCount:(unsigned long long)byteCount {
     NSDictionary *attributes =
         [[NSFileManager defaultManager] attributesOfFileSystemForPath:_receivedFilesPath error:NULL];
-    unsigned long long freeByteCount = [[attributes objectForKey:NSFileSystemFreeSize] unsignedLongLongValue];
-    return freeByteCount > ReservedFreeStorage &&
-           byteCount <= freeByteCount - ReservedFreeStorage;
+    NSNumber *freeSize = [attributes objectForKey:NSFileSystemFreeSize];
+    if (freeSize == nil) return ReceiveSpaceUnavailable;
+    unsigned long long freeByteCount = [freeSize unsignedLongLongValue];
+    if (freeByteCount <= ReservedFreeStorage || byteCount > freeByteCount - ReservedFreeStorage) {
+        return ReceiveInsufficientSpace;
+    }
+    return ReceiveOK;
 }
 
 - (NSString *)stagingPathForIdentifier:(NSString *)identifier {
@@ -86,12 +90,11 @@ static const unsigned long long ReservedFreeStorage = 16ULL * 1024ULL * 1024ULL;
     [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
 }
 
-- (BOOL)saveStagedFileAtPath:(NSString *)stagingPath
+- (ReceiveResult)saveStagedFileAtPath:(NSString *)stagingPath
              destinationPath:(NSString *)destinationPath
                     fileName:(NSString *)fileName
                     fileType:(NSString *)fileType
-                   byteCount:(unsigned long long)byteCount
-                errorMessage:(NSString **)errorMessage {
+                   byteCount:(unsigned long long)byteCount {
     NSFileManager *fileManager = [NSFileManager defaultManager];
     NSString *folderPath = [destinationPath stringByDeletingLastPathComponent];
     BOOL saved = [fileManager createDirectoryAtPath:folderPath
@@ -101,10 +104,7 @@ static const unsigned long long ReservedFreeStorage = 16ULL * 1024ULL * 1024ULL;
                  [fileManager moveItemAtPath:stagingPath toPath:destinationPath error:NULL];
     if (!saved) {
         [fileManager removeItemAtPath:folderPath error:NULL];
-        if (errorMessage != NULL) {
-            *errorMessage = @"Receiving failed: could not save the file.";
-        }
-        return NO;
+        return ReceiveSaveFailed;
     }
 
     NSString *relativePath = [destinationPath substringFromIndex:[_receivedFilesPath length] + 1];
@@ -117,12 +117,9 @@ static const unsigned long long ReservedFreeStorage = 16ULL * 1024ULL * 1024ULL;
     if (![_receivedFiles writeToFile:_indexPath atomically:YES]) {
         [_receivedFiles removeLastObject];
         [fileManager removeItemAtPath:folderPath error:NULL];
-        if (errorMessage != NULL) {
-            *errorMessage = @"Receiving failed: could not update the received-files list.";
-        }
-        return NO;
+        return ReceiveIndexFailed;
     }
-    return YES;
+    return ReceiveOK;
 }
 
 - (NSArray *)receivedFiles {

@@ -25,10 +25,13 @@ try:
                 if not part: break
                 response+=part
             return response
-    def check(name,request,expected,tls=True,body=None):
+    def check(name,request,expected,tls=True,body=None,message=None):
         response=exchange(request,tls)
         assert response.startswith(('HTTP/1.1 %d '%expected).encode()), (name,response[:300])
         if body is not None: assert response.split(b'\r\n\r\n',1)[1]==body, (name,response[:300])
+        if message is not None:
+            payload = json.loads(response.split(b'\r\n\r\n', 1)[1])
+            assert payload == {'message': message}, (name, payload)
         print('PASS',name,flush=True)
     def req(path='/api/localsend/v2/info',method='GET',headers='',body=b''):
         return (method+' '+path+' HTTP/1.1\r\nHost: test\r\n'+headers+'\r\n').encode()+body
@@ -38,7 +41,7 @@ try:
     der=ssl.PEM_cert_to_DER_cert((root/'client.crt').read_text())
     assert info['peer']['fingerprint']==hashlib.sha256(der).hexdigest().upper()
     print('PASS peer fingerprint equals actual TLS client certificate',flush=True)
-    check('plaintext transfer rejected',req('/api/localsend/v2/prepare-upload','POST'),426,False)
+    check('plaintext transfer rejected',req('/api/localsend/v2/prepare-upload','POST'),426,False,message='DipolShare requires HTTPS.')
     check('plaintext upload rejected',req('/api/localsend/v2/upload?token=ok&size=5','POST','Content-Length: 5\r\n',b'hello'),426,False)
     check('fixed metadata body preserved',req('/api/localsend/v2/register','POST','Content-Length: 5\r\n',b'hello'),200,False,b'hello')
     check('chunked metadata decoded',req('/api/localsend/v2/register','POST','Transfer-Encoding: chunked\r\n',b'2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n'),200,False,b'hello')
@@ -47,7 +50,7 @@ try:
     check('fixed upload commits',req(upload,'POST','Content-Length: 5\r\n',b'hello'),200)
     check('chunked upload commits',req(upload,'POST','Transfer-Encoding: chunked\r\n',b'5\r\nhello\r\n0\r\n\r\n'),200)
     check('zero byte upload commits',req('/api/localsend/v2/upload?token=ok&size=0','POST','Content-Length: 0\r\n'),200)
-    check('upload token rejected before continue',req('/api/localsend/v2/upload?token=bad','POST','Content-Length: 5\r\nExpect: 100-continue\r\n'),403)
+    check('upload token rejected before continue',req('/api/localsend/v2/upload?token=bad','POST','Content-Length: 5\r\nExpect: 100-continue\r\n'),403,message='Transfer not authorized.')
     with connect() as s:
         s.sendall(req(upload,'POST','Content-Length: 5\r\nExpect: 100-continue\r\n'))
         response=s.recv(4096); assert response==b'HTTP/1.1 100 Continue\r\n\r\n',response
@@ -60,8 +63,8 @@ try:
     check('JSON size limit',req('/api/localsend/v2/prepare-upload','POST','Content-Length: 1048577\r\n'),413)
     for name,body in [('invalid chunk size',b'g\r\n'),('negative chunk',b'-5\r\n'),('overflow chunk',b'8000000000000000\r\n'),('bad chunk CRLF',b'5\r\nhellox\r\n0\r\n\r\n'),('forbidden trailer',b'5\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n')]:
         check(name,req(upload,'POST','Transfer-Encoding: chunked\r\n',body),400)
-    check('oversized streamed chunk rejected',req(upload,'POST','Transfer-Encoding: chunked\r\n',b'6\r\nhello!\r\n0\r\n\r\n'),422)
-    check('short declared body rejected at finish',req(upload,'POST','Content-Length: 4\r\n',b'hell'),422)
+    check('oversized streamed chunk rejected',req(upload,'POST','Transfer-Encoding: chunked\r\n',b'6\r\nhello!\r\n0\r\n\r\n'),400,message='File size differs from the offer.')
+    check('short declared body rejected at finish',req(upload,'POST','Content-Length: 4\r\n',b'hell'),400,message='File received only in part.')
     check('pipelined extra input rejected',req(upload,'POST','Content-Length: 5\r\n',b'helloGET / HTTP/1.1\r\n\r\n'),400)
     large=b'a'*200000
     check('large fixed body streams within 64KiB',req('/api/localsend/v2/upload?token=ok&size=200000','POST','Content-Length: 200000\r\n',large),200)

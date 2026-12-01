@@ -8,6 +8,22 @@ extern NSString *const ReceiveProgressNotification;
 extern NSString *const ReceivedFilesDidChangeNotification;
 extern NSString *const ReceivePeerDidRegisterNotification;
 
+#if DIPOLSHARE_DEV_TESTING
+typedef enum {
+    ReceiveTestOff,
+    ReceiveTestOffer,
+    ReceiveTestUploadStart,
+    ReceiveTestUploadFinish
+} ReceiveTestStage;
+
+typedef struct {
+    ReceiveTestStage stage;
+    ReceiveResult result;
+} ReceiveErrorTest;
+
+extern NSString *const ReceiveErrorTestDidChangeNotification;
+#endif
+
 @interface Receiver : NSObject <ReceiveServerDelegate> {
     NSCondition *_sessionCondition;
     NSMutableDictionary *_currentSession;
@@ -16,9 +32,16 @@ extern NSString *const ReceivePeerDidRegisterNotification;
     ReceivedFileStore *_fileStore;
     NSTimeInterval _lastProgressUpdateTime;
     BOOL _isReceivingEnabled;
+#if DIPOLSHARE_DEV_TESTING
+    ReceiveErrorTest _pendingErrorTest;
+#endif
 }
 
 + (Receiver *)sharedReceiver;
+#if DIPOLSHARE_DEV_TESTING
+- (ReceiveErrorTest)pendingErrorTest;
+- (void)setTestResult:(ReceiveResult)result forStage:(ReceiveTestStage)stage;
+#endif
 - (void)setLocalInfo:(NSDictionary *)info;
 - (void)stop;
 - (void)checkTimeouts;

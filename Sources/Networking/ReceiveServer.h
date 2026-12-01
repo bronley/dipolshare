@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import "ReceiveResult.h"
 
 @class ReceiveServer;
 
@@ -16,9 +17,9 @@
     beginUploadToTarget:(NSString *)target
                 headers:(NSDictionary *)headers
                    peer:(NSDictionary *)peer
-            errorStatus:(NSInteger *)status;
-- (BOOL)receiveServer:(ReceiveServer *)server upload:(id)upload appendData:(NSData *)data;
-- (NSInteger)receiveServer:(ReceiveServer *)server finishUpload:(id)upload;
+                 result:(ReceiveResult *)result;
+- (ReceiveResult)receiveServer:(ReceiveServer *)server upload:(id)upload appendData:(NSData *)data;
+- (ReceiveResult)receiveServer:(ReceiveServer *)server finishUpload:(id)upload;
 - (void)receiveServer:(ReceiveServer *)server abortUpload:(id)upload;
 @end
 
